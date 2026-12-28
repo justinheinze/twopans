@@ -31,7 +31,7 @@
     "@simplewebauthn/browser": "14.2.0",
     "@simplewebauthn/server": "14.2.1",
     "@tesseract.js-data/eng": "1.0.0",
-    "@vercel/blob": "^2.9.0",
+    "@vercel/blob": "^3.0.1",
     "drizzle-orm": "^0.45.4",
     "fflate": "0.8.4",
     "lucide-react": "1.95.0",
