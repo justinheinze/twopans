@@ -9,7 +9,7 @@ import { dismiss, undoDismissal } from "./inbox";
 import { seedDemoBusiness } from "./demo";
 import {
   BOOKS_START, JournalError, accountLedger, accountTotals, balanceSheet, fiscalYearStart, journal, postJournalEntry, postableAccounts,
-  sheetFrom, trialBalance, voidJournalEntry, type Journal,
+  ownerMoneyLines, sheetFrom, trialBalance, voidJournalEntry, type Journal,
 } from "./journal";
 import { pnlReport, pnlSeries } from "./reports/pnl";
 
@@ -372,6 +372,10 @@ describe.skipIf(!hasDb)("the books as double entries", () => {
     expect(owners.map((e) => [e.date, e.description, e.lines.map((l) => [name(l.account), l.debitMinor, l.creditMinor])])).toEqual([
       ["2026-11-20", "Put in by the owner: TRANSFER FROM PERSONAL CHECKING (fake)", [["Operating (fake) (ends 4321)", 10000, 0], ["Owner contributions", 0, 10000]]],
       ["2026-11-24", "Taken out by the owner: TRANSFER TO PERSONAL CHECKING (fake)", [["Owner draws", 2500, 0], ["Operating (fake) (ends 4321)", 0, 2500]]],
+    ]);
+    // The same lines, as the Activity screen lists them.
+    expect((await ledger().tx(actor, (db) => ownerMoneyLines(db, biz.businessId, nov))).map((l) => [l.date, l.amountMinor, l.account])).toEqual([
+      ["2026-11-20", 10000, "Operating (fake) (ends 4321)"], ["2026-11-24", -2500, "Operating (fake) (ends 4321)"],
     ]);
     // Owner's money is never income or an expense.
     const before = await ledger().tx(actor, (db) => pnlReport(db, biz.businessId, nov));

@@ -2,6 +2,7 @@ import { IntentLink as Link } from "@/components/IntentLink";
 import { DateTime } from "luxon";
 import { notFound } from "next/navigation";
 import { Search } from "lucide-react";
+import { ownerMoneyLines } from "@/core/journal";
 import { formatMoney } from "@/core/money";
 import { listPayments } from "@/core/payments";
 import { listDeposits } from "@/core/reconcile";
@@ -11,9 +12,9 @@ import { businessBasics, keptScreen, requireMembership } from "@/lib/session";
 import { planFor, PROFILE_SOURCE_COLUMNS } from "@/lib/sources";
 import { DayList, groupRows, MonthNav } from "@/components/ui";
 
-type Show = "all" | "in" | "out" | "deposits";
+type Show = "all" | "in" | "out" | "deposits" | "owner";
 interface Entry {
-  key: string; kind: "in" | "out" | "deposit"; date: string; sort: string; href: string;
+  key: string; kind: "in" | "out" | "deposit" | "owner"; date: string; sort: string; href: string;
   title: string; sub: string | null; flag?: string; amount: number;
 }
 
@@ -21,6 +22,9 @@ interface Entry {
  * Phones' second tab: one month of money in, money out and deposits in one
  * list, newest first, by day. Filters narrow it in one tap instead of
  * visiting three pages. Payments, Expenses and Deposits still open on their own.
+ * Money the owner put in or took out (a bank line set aside as an owner draw
+ * or contribution) is listed too, but it is neither income nor an expense, so
+ * it stays out of the totals.
  */
 export default async function Activity({ params, searchParams }: {
   params: Promise<{ businessId: string }>;
@@ -33,7 +37,7 @@ export default async function Activity({ params, searchParams }: {
   const { currency, timeZone } = await businessBasics(m);
   const month = q.month && /^\d{4}-(0[1-9]|1[0-2])$/.test(q.month) ? q.month : DateTime.now().setZone(timeZone).toFormat("yyyy-MM");
   // Kept until something in the business is saved (keptScreen): flipping between tabs doesn't ask the database again.
-  const { payments, expenses, deposits } = await keptScreen(m, ["activity", month], () => ledger.tx(m.actor, async (db) => {
+  const { payments, expenses, deposits, owner } = await keptScreen(m, ["activity", month], () => ledger.tx(m.actor, async (db) => {
     const p = (await db.query(`SELECT ${PROFILE_SOURCE_COLUMNS} FROM business_profiles WHERE business_id = $1`, [businessId])).rows[0];
     const { features } = planFor(p);
     const expenses = (await db.query(
@@ -50,10 +54,13 @@ export default async function Activity({ params, searchParams }: {
       payments: await listPayments(db, businessId, month),
       expenses,
       deposits: features.deposits ? (await listDeposits(db, businessId)).filter((d) => d.arrivalOn.startsWith(month)) : null,
+      owner: await ownerMoneyLines(db, businessId, {
+        from: `${month}-01`, to: DateTime.fromFormat(month, "yyyy-MM").plus({ months: 1 }).toFormat("yyyy-MM-01"),
+      }),
     };
   }));
   const money = (v: number) => formatMoney(v, currency);
-  const show: Show = q.show === "in" || q.show === "out" || (q.show === "deposits" && deposits) ? q.show : "all";
+  const show: Show = q.show === "in" || q.show === "out" || (q.show === "deposits" && deposits) || (q.show === "owner" && owner.length > 0) ? q.show : "all";
 
   const entries: Entry[] = [
     ...payments.map((p): Entry => ({
@@ -76,18 +83,26 @@ export default async function Activity({ params, searchParams }: {
         amount: d.netMinor,
       };
     }),
+    ...owner.map((o): Entry => ({
+      key: `o:${o.id}`, kind: "owner", date: o.date, sort: `${o.date} 99:97`,
+      href: `/b/${businessId}/reports/journal?month=${month}`, title: o.amountMinor > 0 ? "You put money in" : "You took money out",
+      sub: `${o.account}, ${o.description}`, amount: o.amountMinor,
+    })),
   ]
     // Deposits move money already counted as payments, so they have their own filter rather than sitting in All.
-    .filter((e) => (show === "all" && e.kind !== "deposit") || (show === "in" && e.kind === "in") || (show === "out" && e.kind === "out") || (show === "deposits" && e.kind === "deposit"))
+    .filter((e) => (show === "all" && e.kind !== "deposit") || (show === e.kind) || (show === "deposits" && e.kind === "deposit"))
     .sort((a, b) => (a.sort < b.sort ? 1 : a.sort > b.sort ? -1 : 0));
 
-  // A day's line: what came in less what went out. Deposits move money already counted, so they're left out.
+  // A day's line: what came in less what went out. Deposits move money already
+  // counted, and the owner's own money is neither income nor an expense, so both are left out.
   const net = (rows: Entry[]) => rows.reduce((t, e) => t + (e.kind === "in" ? e.amount : e.kind === "out" ? -e.amount : 0), 0);
   const today = DateTime.now().toISODate();
-  const signed = (e: Entry) => (e.kind === "in" ? `+${money(e.amount)}` : e.kind === "out" ? `−${money(e.amount)}` : money(e.amount));
+  const signed = (e: Entry) =>
+    e.kind === "in" || (e.kind === "owner" && e.amount > 0) ? `+${money(Math.abs(e.amount))}`
+      : e.kind === "out" || e.kind === "owner" ? `−${money(Math.abs(e.amount))}` : money(e.amount);
   const groups = groupRows(entries, (e) => e.date).map((g) => {
     const n = net(g.rows);
-    const summary = show === "deposits" ? money(g.rows.reduce((t, e) => t + e.amount, 0)) : n === 0 ? undefined : n > 0 ? `+${money(n)}` : `−${money(-n)}`;
+    const summary = show === "deposits" ? money(g.rows.reduce((t, e) => t + e.amount, 0)) : show === "owner" ? undefined : n === 0 ? undefined : n > 0 ? `+${money(n)}` : `−${money(-n)}`;
     return {
       key: g.key,
       label: g.key === today ? "Today" : DateTime.fromISO(g.key).toFormat("cccc, LLL d"),
@@ -104,6 +119,7 @@ export default async function Activity({ params, searchParams }: {
   const filters: { show: Show; label: string }[] = [
     { show: "all", label: "All" }, { show: "in", label: "Money in" }, { show: "out", label: "Money out" },
     ...(deposits ? [{ show: "deposits" as const, label: "Deposits" }] : []),
+    ...(owner.length > 0 ? [{ show: "owner" as const, label: "Your money" }] : []),
   ];
   const totalIn = payments.reduce((t, p) => t + p.grossMinor - p.refundedMinor, 0);
   const totalOut = expenses.reduce((t, e) => t + Number(e.amount), 0);
