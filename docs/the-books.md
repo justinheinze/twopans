@@ -47,6 +47,14 @@ of any day you pick.
 - **Equity**: what the owner put in and took out, what was earned in earlier
   years, and what's been earned this year so far.
 
+When you set aside a bank line in the inbox as **Owner draw or contribution**,
+it goes on the books: money in from your own pocket counts under **Owner
+contributions**, and money you took out counts under **Owner draws**. In both
+cases the bank account moves by the same amount. Neither one is income or an
+expense. Undo the set-aside and the entry comes off again. A line set aside for
+any other reason, such as a transfer between your own accounts, stays off the
+books.
+
 Total assets always equal liabilities plus equity. The page shows both
 figures so you can see that they do.
 

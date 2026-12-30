@@ -29,6 +29,10 @@
 //   business-use share
 //               the part of an expense that isn't the business's is the
 //               owner's, not a cost
+//   owner draw or contribution
+//               a bank line set aside as the owner's own money: the bank or
+//               card account against "Owner contributions" (money in) or
+//               "Owner draws" (money out). Undoing the set-aside removes it
 //
 // On top of those come the entries a person posts (journal_entries): opening
 // balances, and whatever an accountant adjusts by hand.
@@ -79,7 +83,7 @@ export interface JournalLine {
   description: string;
 }
 
-export type JournalSource = PnlEntry["source"]["type"] | "payout";
+export type JournalSource = PnlEntry["source"]["type"] | "payout" | "bank_line";
 
 export interface JournalEntry {
   key: string;
@@ -113,7 +117,7 @@ const MONEY_KIND: Record<string, { kind: AccountKind; sort: number }> = {
 /** Every entry dated in the range (`to` is exclusive), each one balanced. */
 export async function journal(db: pg.ClientBase, businessId: string, range: DateRange): Promise<Journal> {
   const params = [businessId, range.from, range.to];
-  const [loaded, biz, money, defaults, tenders, bankMatched, refundTenders, expenseAccounts, payouts, adjustments, items, posted] = await atOnce(db, [
+  const [loaded, biz, money, defaults, tenders, bankMatched, refundTenders, expenseAccounts, payouts, adjustments, items, posted, ownersMoney] = await atOnce(db, [
     () => pnlLedger(db, businessId, range),
     () => db.query("SELECT fiscal_year_start_month FROM businesses WHERE id = $1", [businessId]),
     () => db.query(
@@ -127,7 +131,11 @@ export async function journal(db: pg.ClientBase, businessId: string, range: Date
        SELECT 'packages', d.category_id FROM category_defaults d JOIN categories c ON c.id = d.category_id
         WHERE d.business_id = $1 AND d.purpose = 'payment_line:package_sale' AND c.type = 'liability'
        UNION ALL
-       SELECT 'purchases', c.id FROM categories c WHERE c.business_id = $1 AND c.template_key = 'asset_inventory' AND c.type = 'asset'`,
+       SELECT 'purchases', c.id FROM categories c WHERE c.business_id = $1 AND c.template_key = 'asset_inventory' AND c.type = 'asset'
+       UNION ALL
+       SELECT 'contributions', c.id FROM categories c WHERE c.business_id = $1 AND c.template_key = 'eq_contributions' AND c.type = 'equity'
+       UNION ALL
+       SELECT 'draws', c.id FROM categories c WHERE c.business_id = $1 AND c.template_key = 'eq_draws' AND c.type = 'equity'`,
       [businessId],
     ),
     // Gift card and cash tenders of payments in the period (a day either side, so no time zone can drop one).
@@ -184,6 +192,18 @@ export async function journal(db: pg.ClientBase, businessId: string, range: Date
          FROM journal_entries e JOIN journal_lines l ON l.entry_id = e.id
         WHERE e.business_id = $1 AND e.voided_at IS NULL AND e.entry_on >= $2::date AND e.entry_on < $3::date
         ORDER BY e.entry_on, e.created_at, e.id, l.position`,
+      params,
+    ),
+    // Bank lines set aside as the owner's own money going in or out. A line
+    // matched to a record since then is that record's, so it isn't read twice.
+    () => db.query(
+      `SELECT t.id, to_char(t.posted_on, 'YYYY-MM-DD') AS date, t.amount_minor::bigint AS amount, t.account_id, t.description
+         FROM review_dismissals d JOIN bank_transactions t ON t.business_id = d.business_id AND t.id = d.record_id
+        WHERE d.business_id = $1 AND d.kind = 'bank_line' AND d.record_table = 'bank_transactions' AND d.reason = 'owner_draw'
+          AND d.undone_at IS NULL AND t.voided_at IS NULL AND t.amount_minor <> 0
+          AND t.matched_payout_id IS NULL AND t.matched_expense_id IS NULL AND t.matched_payment_id IS NULL
+          AND t.posted_on >= $2::date AND t.posted_on < $3::date
+        ORDER BY t.posted_on, t.id`,
       params,
     ),
   ]);
@@ -360,6 +380,20 @@ export async function journal(db: pg.ClientBase, businessId: string, range: Date
         lines: [line(sys("owner"), -cost, what), line(sys("inventory"), cost, what)],
       });
     }
+  }
+
+  // The owner's own money: in is a contribution, out is a draw. A business
+  // without those categories (renamed templates are still found by their
+  // key) gets the owner's account instead.
+  for (const r of ownersMoney.rows) {
+    const amount = Number(r.amount);
+    const which = amount > 0 ? "contributions" : "draws";
+    const equity = held.has(which) ? categoryAccount(held.get(which)!, "held") : sys("owner");
+    const what = `${amount > 0 ? "Put in by the owner" : "Taken out by the owner"}: ${r.description as string}`.slice(0, 200);
+    entries.push({
+      key: `bank_line:${r.id}`, date: r.date as string, source: { type: "bank_line", id: r.id as string }, description: what,
+      lines: debitsFirst([line(moneyAccount(r.account_id as string), -amount, what), line(equity, amount, what)]),
+    });
   }
 
   const byId = new Map<string, JournalEntry>();
