@@ -194,18 +194,7 @@ export async function journal(db: pg.ClientBase, businessId: string, range: Date
         ORDER BY e.entry_on, e.created_at, e.id, l.position`,
       params,
     ),
-    // Bank lines set aside as the owner's own money going in or out. A line
-    // matched to a record since then is that record's, so it isn't read twice.
-    () => db.query(
-      `SELECT t.id, to_char(t.posted_on, 'YYYY-MM-DD') AS date, t.amount_minor::bigint AS amount, t.account_id, t.description
-         FROM review_dismissals d JOIN bank_transactions t ON t.business_id = d.business_id AND t.id = d.record_id
-        WHERE d.business_id = $1 AND d.kind = 'bank_line' AND d.record_table = 'bank_transactions' AND d.reason = 'owner_draw'
-          AND d.undone_at IS NULL AND t.voided_at IS NULL AND t.amount_minor <> 0
-          AND t.matched_payout_id IS NULL AND t.matched_expense_id IS NULL AND t.matched_payment_id IS NULL
-          AND t.posted_on >= $2::date AND t.posted_on < $3::date
-        ORDER BY t.posted_on, t.id`,
-      params,
-    ),
+    () => ownerMoneyLines(db, businessId, range),
   ]);
 
   const accrual = loaded.s.accounting_basis === "accrual";
@@ -385,14 +374,14 @@ export async function journal(db: pg.ClientBase, businessId: string, range: Date
   // The owner's own money: in is a contribution, out is a draw. A business
   // without those categories (renamed templates are still found by their
   // key) gets the owner's account instead.
-  for (const r of ownersMoney.rows) {
-    const amount = Number(r.amount);
+  for (const r of ownersMoney) {
+    const amount = r.amountMinor;
     const which = amount > 0 ? "contributions" : "draws";
     const equity = held.has(which) ? categoryAccount(held.get(which)!, "held") : sys("owner");
-    const what = `${amount > 0 ? "Put in by the owner" : "Taken out by the owner"}: ${r.description as string}`.slice(0, 200);
+    const what = `${amount > 0 ? "Put in by the owner" : "Taken out by the owner"}: ${r.description}`.slice(0, 200);
     entries.push({
-      key: `bank_line:${r.id}`, date: r.date as string, source: { type: "bank_line", id: r.id as string }, description: what,
-      lines: debitsFirst([line(moneyAccount(r.account_id as string), -amount, what), line(equity, amount, what)]),
+      key: `bank_line:${r.id}`, date: r.date, source: { type: "bank_line", id: r.id }, description: what,
+      lines: debitsFirst([line(moneyAccount(r.accountId), -amount, what), line(equity, amount, what)]),
     });
   }
 
@@ -417,6 +406,43 @@ export async function journal(db: pg.ClientBase, businessId: string, range: Date
     from: range.from, to: range.to, currency: loaded.s.currency, basis: loaded.s.accounting_basis,
     fiscalYearStartMonth: Number(biz.rows[0]?.fiscal_year_start_month ?? 1), accounts, entries,
   };
+}
+
+export interface OwnerMoneyLine {
+  /** The bank line's id. */
+  id: string;
+  date: string;
+  /** + put in by the owner, - taken out. */
+  amountMinor: number;
+  accountId: string;
+  /** The account's nickname, with its last four when it has them. */
+  account: string;
+  description: string;
+}
+
+/**
+ * Bank lines set aside as the owner's own money going in or out, dated in the
+ * range (`to` is exclusive), oldest first. A line matched to a record since
+ * then is that record's, so it isn't read twice.
+ */
+export async function ownerMoneyLines(db: pg.ClientBase, businessId: string, range: DateRange): Promise<OwnerMoneyLine[]> {
+  const { rows } = await db.query(
+    `SELECT t.id, to_char(t.posted_on, 'YYYY-MM-DD') AS date, t.amount_minor::bigint AS amount, t.account_id, t.description,
+            a.nickname, a.last_four
+       FROM review_dismissals d
+       JOIN bank_transactions t ON t.business_id = d.business_id AND t.id = d.record_id
+       JOIN accounts a ON a.id = t.account_id
+      WHERE d.business_id = $1 AND d.kind = 'bank_line' AND d.record_table = 'bank_transactions' AND d.reason = 'owner_draw'
+        AND d.undone_at IS NULL AND t.voided_at IS NULL AND t.amount_minor <> 0
+        AND t.matched_payout_id IS NULL AND t.matched_expense_id IS NULL AND t.matched_payment_id IS NULL
+        AND t.posted_on >= $2::date AND t.posted_on < $3::date
+      ORDER BY t.posted_on, t.id`,
+    [businessId, range.from, range.to],
+  );
+  return rows.map((r) => ({
+    id: r.id as string, date: r.date as string, amountMinor: Number(r.amount), accountId: r.account_id as string,
+    account: r.last_four ? `${r.nickname} (ends ${r.last_four})` : (r.nickname as string), description: r.description as string,
+  }));
 }
 
 const debitsFirst = (lines: JournalLine[]) => [...lines.filter((l) => l.debitMinor > 0), ...lines.filter((l) => l.debitMinor === 0)];
