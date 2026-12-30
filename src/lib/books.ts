@@ -20,7 +20,7 @@ export function sourceHref(businessId: string, source: JournalEntry["source"]): 
 /** What kind of record an entry came from, in a word or two. */
 export const SOURCE_LABELS: Record<JournalEntry["source"]["type"], string> = {
   payment: "Payment", refund: "Refund", fee: "Fee", expense: "Expense", invoice: "Invoice", redemption: "Session used",
-  adjustment: "Balance change", item: "Item", payout: "Deposit", journal: "Posted by hand",
+  adjustment: "Balance change", item: "Item", payout: "Deposit", journal: "Posted by hand", bank_line: "Owner's money",
 };
 
 /** The day a books screen is as of: the one in the address when it is a real date, today in the business's time zone otherwise. */

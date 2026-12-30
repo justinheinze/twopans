@@ -5,6 +5,7 @@ import { manualAdapter } from "@/adapters/manual";
 import entries from "@/adapters/manual/fixtures/entries.json";
 import { app, closePools, hasDb, newBusiness, owner, type TestBusiness } from "../../tests/helpers/db";
 import { BooksLockedError, setLock } from "./books-lock";
+import { dismiss, undoDismissal } from "./inbox";
 import { seedDemoBusiness } from "./demo";
 import {
   BOOKS_START, JournalError, accountLedger, accountTotals, balanceSheet, fiscalYearStart, journal, postJournalEntry, postableAccounts,
@@ -343,6 +344,58 @@ describe.skipIf(!hasDb)("the books as double entries", () => {
     await expect(ledger().tx(actorOf(other), (db) => postJournalEntry(db, biz.businessId, entry))).rejects.toThrow(/row-level security/);
     const theirs = await ledger().tx(actorOf(other), (db) => journal(db, biz.businessId, nov).catch(() => null));
     expect(theirs).toBeNull();
+  });
+
+  it("a bank line set aside as the owner's money moves the bank account and the owner's equity", async () => {
+    const { biz, actor, bank } = await seeded();
+    let n = 0;
+    const bankLine = async (postedOn: string, amountMinor: number, description: string) => (await owner().query(
+      `WITH r AS (INSERT INTO raw_events (business_id, source, external_id, payload) VALUES ($1, 'test', $5, '{}') RETURNING id)
+       INSERT INTO bank_transactions (business_id, account_id, posted_on, currency, amount_minor, description, source, external_id, raw_event_id)
+       SELECT $1, $2, $3, 'USD', $4, $6, 'test', $5, id FROM r RETURNING id`,
+      [biz.businessId, bank, postedOn, amountMinor, `owner-line-${++n}`, description],
+    )).rows[0].id as string;
+    const putIn = await bankLine("2026-11-20", 10000, "TRANSFER FROM PERSONAL CHECKING (fake)");
+    const tookOut = await bankLine("2026-11-24", -2500, "TRANSFER TO PERSONAL CHECKING (fake)");
+    const moved = await bankLine("2026-11-25", 4000, "TRANSFER FROM SAVINGS (fake)");
+    await ledger().tx(actor, async (db) => {
+      await dismiss(db, biz.businessId, "money_in", putIn, "owner_draw");
+      await dismiss(db, biz.businessId, "money_out", tookOut, "owner_draw");
+      // Any other reason keeps the line off the books, as before.
+      await dismiss(db, biz.businessId, "money_in", moved, "transfer");
+    });
+
+    const j = await ledger().tx(actor, (db) => journal(db, biz.businessId, nov));
+    everyEntryBalances(j);
+    const name = (key: string) => j.accounts.get(key)!.name;
+    const owners = j.entries.filter((e) => e.source.type === "bank_line");
+    expect(owners.map((e) => [e.date, e.description, e.lines.map((l) => [name(l.account), l.debitMinor, l.creditMinor])])).toEqual([
+      ["2026-11-20", "Put in by the owner: TRANSFER FROM PERSONAL CHECKING (fake)", [["Operating (fake) (ends 4321)", 10000, 0], ["Owner contributions", 0, 10000]]],
+      ["2026-11-24", "Taken out by the owner: TRANSFER TO PERSONAL CHECKING (fake)", [["Owner draws", 2500, 0], ["Operating (fake) (ends 4321)", 0, 2500]]],
+    ]);
+    // Owner's money is never income or an expense.
+    const before = await ledger().tx(actor, (db) => pnlReport(db, biz.businessId, nov));
+    expect(earned(j)).toMatchObject({ netMinor: before.totals.netMinor });
+    const sheet = sheetFrom(j, "2026-11-30");
+    expect(sheet.differenceMinor).toBe(0);
+    expect(sheet.equity.filter((r) => /^Owner (contributions|draws)$/.test(r.name)).map((r) => [r.name, r.amountMinor])).toEqual([
+      ["Owner contributions", 10000], ["Owner draws", -2500],
+    ]);
+
+    // Undoing the set-aside takes the entry back out.
+    const dismissal = (await owner().query("SELECT id FROM review_dismissals WHERE record_id = $1 AND undone_at IS NULL", [tookOut])).rows[0].id as string;
+    await ledger().tx(actor, (db) => undoDismissal(db, biz.businessId, dismissal));
+    const after = await ledger().tx(actor, (db) => journal(db, biz.businessId, nov));
+    expect(after.entries.filter((e) => e.source.type === "bank_line").map((e) => e.source.id)).toEqual([putIn]);
+
+    // In a locked period the owner's money can't be set aside or taken back; other reasons still can.
+    await ledger().tx(actor, (db) => setLock(db, biz.businessId, "2026-11-30"));
+    await expect(ledger().tx(actor, (db) => dismiss(db, biz.businessId, "money_out", tookOut, "owner_draw"))).rejects.toThrow(BooksLockedError);
+    const locked = (await owner().query("SELECT id FROM review_dismissals WHERE record_id = $1 AND undone_at IS NULL", [putIn])).rows[0].id as string;
+    await expect(ledger().tx(actor, (db) => undoDismissal(db, biz.businessId, locked))).rejects.toThrow(BooksLockedError);
+    await ledger().tx(actor, (db) => dismiss(db, biz.businessId, "money_out", tookOut, "not_expense"));
+    const late = await bankLine("2026-12-02", 5000, "TRANSFER FROM PERSONAL CHECKING (fake)");
+    await ledger().tx(actor, (db) => dismiss(db, biz.businessId, "money_in", late, "owner_draw"));
   });
 
   it("keeps a locked period closed to new and voided entries", async () => {
